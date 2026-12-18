@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Object Detection and Tracking</title>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<style>
+  body { font-family: Arial, sans-serif; background: #0f172a; color: #f1f5f9; text-align: center; margin: 0; padding: 20px; }
+  .controls { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin: 16px; }
+  button { padding: 10px 18px; border: 0; border-radius: 8px; background: #2563eb; color: white; cursor: pointer; }
+  button:disabled { background: #475569; cursor: not-allowed; }
+  canvas { width: 100%; max-width: 800px; background: black; border-radius: 10px; }
+  video { display: none; }
+</style>
+</head>
+<body>
+  <h1>Object Detection and Tracking</h1>
+  <p id="status">Loading model...</p>
+  <div class="controls">
+    <button id="cam" disabled>Start Webcam</button>
+    <button id="file" disabled>Choose Video</button>
+    <button id="stop">Stop</button>
+    <input id="input" type="file" accept="video/*" hidden>
+  </div>
+  <canvas id="canvas" width="640" height="480"></canvas>
+  <video id="video" muted playsinline></video>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
+let model, run = 0, tracks = [], nextId = 1, url = null;
+
+function iou(a, b) {
+  const w = Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]);
+  const h = Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]);
+  if (w <= 0 || h <= 0) return 0;
+  return w * h / (a[2] * a[3] + b[2] * b[3] - w * h);
+}
+
+// SORT-style tracker: predict position, match by IoU, assign IDs
+function track(dets) {
+  const pairs = [];
+  tracks.forEach(t => {
+    const p = [t.box[0] + t.v[0] * (t.lost + 1), t.box[1] + t.v[1] * (t.lost + 1), t.box[2], t.box[3]];
+    dets.forEach(d => {
+      const s = iou(p, d.bbox);
+      if (s > 0.2 && t.label === d.class) pairs.push({ t, d, s });
+    });
+  });
+  pairs.sort((a, b) => b.s - a.s);
+  const usedT = new Set(), usedD = new Set();
+  for (const { t, d } of pairs) {
+    if (usedT.has(t) || usedD.has(d)) continue;
+    usedT.add(t); usedD.add(d);
+    const n = t.lost + 1;
+    t.v = [0.7 * t.v[0] + 0.3 * (d.bbox[0] - t.box[0]) / n, 0.7 * t.v[1] + 0.3 * (d.bbox[1] - t.box[1]) / n];
+    t.box = d.bbox; t.score = d.score; t.lost = 0;
+  }
+  tracks.forEach(t => { if (!usedT.has(t)) t.lost++; });
+  tracks = tracks.filter(t => t.lost <= 15);
+  dets.forEach(d => {
+    if (!usedD.has(d)) tracks.push({ id: nextId++, label: d.class, box: d.bbox, score: d.score, v: [0, 0], lost: 0 });
+  });
+}
+
+function draw() {
+  ctx.lineWidth = 3;
+  ctx.font = "bold 16px Arial";
+  for (const t of tracks) {
+    if (t.lost) continue;
+    const [x, y, w, h] = t.box;
+    const color = `hsl(${t.id * 67 % 360}, 75%, 40%)`;
+    const text = `${t.label} ID:${t.id} ${Math.round(t.score * 100)}%`;
+    const ty = Math.max(y - 24, 0);
+    ctx.strokeStyle = ctx.fillStyle = color;
+    ctx.strokeRect(x, y, w, h);
+    ctx.fillRect(x, ty, ctx.measureText(text).width + 10, 24);
+    ctx.fillStyle = "white";
+    ctx.fillText(text, x + 5, ty + 17);
+  }
+}
+
+async function loop(me) {
+  let prev = performance.now();
+  while (me === run && !video.ended) {
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    ctx.drawImage(video, 0, 0);
+    const dets = await model.detect(canvas, 20, 0.5);
+    if (me !== run) return;
+    track(dets);
+    draw();
+    const now = performance.now();
+    $("status").textContent = `Running | FPS: ${(1000 / (now - prev)).toFixed(1)}`;
+    prev = now;
+    await new Promise(r => setTimeout(r, 0));
+  }
+  if (me === run) $("status").textContent = "Video ended";
+}
+
+function stop() {
+  run++;
+  video.pause();
+  if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
+  video.srcObject = null;
+  video.removeAttribute("src");
+  if (url) URL.revokeObjectURL(url);
+  url = null; tracks = []; nextId = 1;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (model) $("status").textContent = "Ready";
+}
+
+async function start(getSource) {
+  stop();
+  const me = run;
+  try {
+    await getSource(me);
+    if (me !== run) return;
+    await video.play();
+    await loop(me);
+  } catch (e) {
+    if (me === run) $("status").textContent = "Error: " + e.message;
+  }
+}
+
+$("cam").onclick = () => start(async me => {
+  const s = await navigator.mediaDevices.getUserMedia({ video: true });
+  if (me !== run) return s.getTracks().forEach(t => t.stop());
+  video.srcObject = s;
+});
+$("file").onclick = () => $("input").click();
+$("input").onchange = e => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (f) start(async () => { video.src = url = URL.createObjectURL(f); });
+};
+$("stop").onclick = stop;
+
+cocoSsd.load().then(m => {
+  model = m;
+  $("cam").disabled = $("file").disabled = false;
+  $("status").textContent = "Ready";
+}).catch(e => $("status").textContent = "Model load aagala. Internet check pannu. " + e.message);
+</script>
+</body>
+</html>
